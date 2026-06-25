@@ -41,9 +41,9 @@ clear; clc; close all;
 params = struct();
 
 % --- Paths ---
-params.suite2p_dir    = '\\sv-nas1.rcp.epfl.ch\Petersen-Lab\analysis\Mauro_Pulin\Data_all\Rig6\2026\20260520_GCaMP_PdCO\MP105\SI\FOV5\tiffs_to_analyse\suite2p\plane0';
-params.wavesurfer_dir = '\\sv-nas1.rcp.epfl.ch\Petersen-Lab\analysis\Mauro_Pulin\Data_all\Rig6\2026\20260520_GCaMP_PdCO\MP105\SI\FOV5\wavesurfer';
-params.output_dir     = '\\sv-nas1.rcp.epfl.ch\Petersen-Lab\analysis\Mauro_Pulin\Data_all\Rig6\2026\20260520_GCaMP_PdCO\MP105\SI\FOV5\results';
+params.suite2p_dir    = '\\sv-nas1.rcp.epfl.ch\Petersen-Lab\analysis\Mauro_Pulin\Data_all\Rig6\2026\20260324_GCaMP_PdCO\MP099\FOV2\tiffs_to_analyse\suite2p\plane0';
+params.wavesurfer_dir = '\\sv-nas1.rcp.epfl.ch\Petersen-Lab\analysis\Mauro_Pulin\Data_all\Rig6\2026\20260324_GCaMP_PdCO\MP099\FOV2\wavesurfer';
+params.output_dir     = '\\sv-nas1.rcp.epfl.ch\Petersen-Lab\analysis\Mauro_Pulin\Data_all\Rig6\2026\20260324_GCaMP_PdCO\MP099\FOV2\results';
 
 % --- Acquisition structure ---
 params.Fs                 = 30;    % imaging frame rate (Hz); overridden by ops.fs if present
@@ -52,7 +52,7 @@ params.n_blocks           = 3;     % baseline / PdCO on / PdCO off
 params.block_names        = {'Baseline','PdCO on','PdCO off'};
 
 % --- Stimulation ---
-params.stim_frame         = 60;    % first stim frame: 0-indexed (Suite2p/Python), = 2.000 s at 30 Hz
+params.stim_frame         = 61;    % first stim frame (1-indexed, matches Fiji/ScanImage frame number)
 params.opt_pulse2_offset_s = 0.050; % 2nd optical pulse: exactly 50 ms after first pulse
 % Trial type sequence within each block: 1 = optical, 2 = whisker
 % Default: odd trials = optical, even = whisker
@@ -378,25 +378,84 @@ end
 %      Peak and area ΔF/F compared across blocks.
 %      Statistics: Friedman + pairwise Wilcoxon signed-rank.
 %% ──────────────────────────────────────────────────────────
-fprintf('\n=== Quantifying PdCO modulation ===\n');
+fprintf('\n=== Quantifying mean peak amplitude ===\n');
 
 modulation = struct();
 for s = 1:2
     sl = stim_labels{s};
     for b = 1:3
-        mr = mean_resp.(sl){b};
-        modulation.(sl).peak_mean(:,b) = max(mr(:, resp_window), [], 2);
-        modulation.(sl).area_mean(:,b) = mean(mr(:, resp_window), 2);
+        tidx = stim_trial_sets{s}{b};
+        if isempty(tidx)
+            modulation.(sl).peak_mean(:,b) = NaN;
+            modulation.(sl).area_mean(:,b) = NaN;
+        else
+            % Mean of per-trial peaks across all trials (more robust than
+            % peak of the mean trace — not sensitive to response timing jitter)
+            for r = 1:n_roi
+                peaks_per_trial = squeeze(max(dFF(r, resp_window, tidx), [], 2));
+                modulation.(sl).peak_mean(r,b) = mean(peaks_per_trial, 'omitnan');
+                modulation.(sl).area_mean(r,b) = mean(mean(dFF(r, resp_window, tidx), 2), 'omitnan');
+            end
+        end
     end
     bl_peak = modulation.(sl).peak_mean(:,1);
     bl_peak(bl_peak <= 0) = NaN;
     modulation.(sl).peak_norm = modulation.(sl).peak_mean ./ bl_peak;
 end
 
-% ── Statistical tests ────────────────────────────────────
-fprintf('\n  PdCO modulation statistics (responsive ROIs):\n');
+% ── Response probability and potency across all 3 blocks ─────────────────
+% Apply same per-trial SNR criterion to all blocks:
+%   pr      = fraction of trials passing SNR criterion   [n_roi × 3]
+%   potency = mean peak ΔF/F on successful trials only   [n_roi × 3]
+%   potency_traces = mean trace of successful trials     {stim}{block}
+fprintf('  Computing response probability and potency across blocks...\n');
+
 pair_labels = {'Baseline vs PdCO-on','PdCO-on vs PdCO-off','Baseline vs PdCO-off'};
 pairs       = {[1 2],[2 3],[1 3]};
+
+potency_traces = struct();
+for s = 1:2
+    sl = stim_labels{s};
+    all_trial_sets = stim_trial_sets{s};
+    modulation.(sl).pr      = zeros(n_roi, 3);
+    modulation.(sl).potency = zeros(n_roi, 3);
+    potency_traces.(sl) = cell(1,3);
+
+    for b = 1:3
+        tidx = all_trial_sets{b};
+        if isempty(tidx)
+            modulation.(sl).pr(:,b)      = NaN;
+            modulation.(sl).potency(:,b) = NaN;
+            potency_traces.(sl){b}       = NaN(n_roi, n_frames_per_trial);
+            continue;
+        end
+        n_t = numel(tidx);
+        pr_b = zeros(n_roi, 1);
+        potency_b = zeros(n_roi, 1);
+        pot_traces_b = zeros(n_roi, n_frames_per_trial);
+
+        for r = 1:n_roi
+            resp_peaks = squeeze(max(dFF(r, resp_window, tidx), [], 2));
+            base_stds  = squeeze(std(dFF(r, base_window, tidx), 0, 2));
+            snr_trial  = resp_peaks ./ (base_stds + 1e-6);
+            passing    = snr_trial >= params.snr_threshold;
+            pr_b(r) = sum(passing) / n_t;
+            if sum(passing) > 0
+                potency_b(r) = mean(resp_peaks(passing), 'omitnan');
+                pot_traces_b(r,:) = mean(dFF(r, :, tidx(passing)), 3, 'omitnan');
+            else
+                potency_b(r) = NaN;
+                pot_traces_b(r,:) = NaN;
+            end
+        end
+        modulation.(sl).pr(:,b)      = pr_b;
+        modulation.(sl).potency(:,b) = potency_b;
+        potency_traces.(sl){b}       = pot_traces_b;
+    end
+end
+
+% ── Statistical tests ────────────────────────────────────
+fprintf('\n  Mean peak amplitude statistics (responsive ROIs):\n');
 
 for s = 1:2
     sl = stim_labels{s};
@@ -445,8 +504,8 @@ for c = 0:3
 end
 
 % PdCO suppression categories (per stim type, for responsive ROIs only)
-threshold_decrease = 0.20;   % ≥20 % decrease = suppressed
-threshold_recovery = 0.80;   % ≥80 % of baseline = recovered
+threshold_decrease = 0.30;   % ≥30 % decrease = suppressed
+threshold_recovery = 0.70;   % ≥70 % of baseline = recovered
 
 pdco_mod_category = zeros(n_roi, 2);   % col1=optical, col2=whisker
 pdco_cat_labels = {'Suppressed + Recovered','Suppressed + Not recovered','Not suppressed'};
@@ -507,9 +566,14 @@ if params.plot_spatial
     end
     fprintf(' done.\n');
 
-    % Background image (normalised mean image)
-    if isfield(ops,'meanImg')
-        img_bg = ops.meanImg;
+    % Background image — load meanImg from ops (Fall.mat) if available
+    if isfield(ops,'meanImg') && ~isempty(ops.meanImg)
+        ops_meanImg = ops.meanImg;
+    else
+        ops_meanImg = [];
+    end
+    if ~isempty(ops_meanImg)
+        img_bg = ops_meanImg;
         img_bg = (img_bg - min(img_bg(:))) / (max(img_bg(:)) - min(img_bg(:)) + eps);
     else
         img_bg = [];
@@ -537,7 +601,7 @@ if params.plot_spatial
             sprintf('%s (n=%d)',class_labels{c+1},numel(idx)), roi_boundaries);
     end
     lgd = legend(ax,'Location','southoutside','NumColumns',2);
-    lgd.TextColor = 'k'; lgd.EdgeColor = 'none';
+    lgd.TextColor = 'k'; lgd.EdgeColor = [0.8 0.8 0.8]; lgd.Color = 'w';
     title(ax,'ROI classification'); xlabel(ax,'x (px)'); ylabel(ax,'y (px)');
     set(ax,'XColor','k','YColor','k','FontSize',10);
     if params.save_figures
@@ -582,7 +646,7 @@ if params.plot_spatial
                 sprintf('%s (n=%d)',pdco_cat_labels{c},numel(idx)), roi_boundaries);
         end
         lgd2 = legend(ax2,'Location','southoutside','NumColumns',1);
-        lgd2.TextColor = 'k'; lgd2.EdgeColor = 'none';
+        lgd2.TextColor = 'k'; lgd2.EdgeColor = [0.8 0.8 0.8]; lgd2.Color = 'w';
         title(ax2, sprintf('PdCO modulation — %s stimulation', sl));
         xlabel(ax2,'x (px)'); ylabel(ax2,'y (px)');
         set(ax2,'XColor','k','YColor','k','FontSize',10);
@@ -632,15 +696,15 @@ if params.plot_spatial
         colormap(ax3, hot);
         cb = colorbar(ax3);
         clim(ax3, [0 pv_max]);
-        cb.Color = 'w'; cb.Label.String = 'Peak ΔF/F (baseline)';
-        cb.Label.Color = 'w'; cb.Label.FontSize = 10;
+        cb.Color = 'k'; cb.Label.String = 'Peak ΔF/F (baseline)';
+        cb.Label.Color = 'k'; cb.Label.FontSize = 10;
         title(ax3, sprintf('Peak ΔF/F — %s stimulation (baseline block)', stim_disp{s}), ...
-              'Color','w','FontSize',11);
+              'Color','k','FontSize',11);
         xlabel(ax3,'x (px)'); ylabel(ax3,'y (px)');
-        set(ax3,'XColor','w','YColor','w','FontSize',10);
+        set(ax3,'XColor','k','YColor','k','FontSize',10);
     end
-    set(fig_s1d,'Color','k');
-    sgtitle('Spatial map: peak ΔF/F (baseline block)','Color','w','FontSize',13);
+    set(fig_s1d,'Color','w');
+    sgtitle('Spatial map: peak ΔF/F (baseline block)','Color','k','FontSize',13);
     if params.save_figures
         savefig(fig_s1d, fullfile(params.output_dir,'figS1d_spatial_magnitude.fig'));
         exportgraphics(fig_s1d, fullfile(params.output_dir,'figS1d_spatial_magnitude.pdf'),...
@@ -653,7 +717,7 @@ end
 %% ──────────────────────────────────────────────────────────
 %  9.  TRACE PLOTS & HEATMAPS
 %% ──────────────────────────────────────────────────────────
-time_axis    = (1:n_frames_per_trial) / params.Fs;   % 1-indexed: frame 1 -> 1/Fs s, frame 60 -> 2.000 s
+time_axis    = (0:n_frames_per_trial-1) / params.Fs;  % 0-indexed: frame 1 -> 0 s, frame 61 -> 60/30 = 2.000 s
 block_colors = {[0.35 0.35 0.35],[0.85 0.10 0.85],[0.10 0.65 0.25]};  % grey / magenta / green
 stim_colors  = {[0.20 0.50 0.90],[0.90 0.40 0.10]};
 
@@ -664,7 +728,7 @@ if params.plot_traces
     % Frames to blank for optical stim (light artifact): frames 60 and 61
     % (0-indexed: stim_frame and stim_frame+1). Set to NaN before plotting
     % so the trace has a clean gap rather than a saturated artifact spike.
-    opt_artifact_frames = [params.stim_frame, params.stim_frame+1, params.stim_frame+2];
+    opt_artifact_frames = [params.stim_frame, params.stim_frame+1];  % artifact appears in stim frame and next frame
 
     for s = 1:2
         sl = stim_labels{s};
@@ -701,11 +765,11 @@ if params.plot_traces
             plot(time_axis, gm, 'Color',col, 'LineWidth',2, ...
                  'DisplayName', params.block_names{b});
         end
-        xline(params.stim_frame/params.Fs,'--','Color',stim_colors{s},'LineWidth',1.5,...
+        xline((params.stim_frame-1)/params.Fs,'--','Color',stim_colors{s},'LineWidth',1.5,...
               'Label','Stim onset','LabelVerticalAlignment','bottom');
         if s==1
-            xline(params.stim_frame/params.Fs + params.opt_pulse2_offset_s,'--',...
-                  'Color',stim_colors{s},'LineWidth',1,'HandleVisibility','off');  % 2.000 + 0.050 = 2.050 s
+            xline((params.stim_frame-1)/params.Fs + params.opt_pulse2_offset_s,'--',...
+                  'Color',stim_colors{s},'LineWidth',1.5,'HandleVisibility','off');  % 2.000 + 0.050 = 2.050 s
         end
         xlabel('Time (s)'); ylabel('ΔF/F');
         title(sprintf('Grand mean ΔF/F — %s stim (n=%d ROIs)', sl, sum(resp_mask)));
@@ -720,7 +784,7 @@ if params.plot_traces
     end
 
     %% Fig 2: Peak ΔF/F across blocks — bar + individual ROIs
-    fig2 = figure('Name','PdCO modulation — peak ΔF/F','Color','w','Position',[150 150 700 500]);
+    fig2 = figure('Name','Mean peak amplitude','Color','w','Position',[150 150 700 500]);
     for s = 1:2
         sl = stim_labels{s};
         if s==1; resp_mask=is_resp_optical; else; resp_mask=is_resp_whisker; end
@@ -736,16 +800,131 @@ if params.plot_traces
                  'LineWidth',0.5,'MarkerSize',3);
         end
         set(gca,'XTick',1:3,'XTickLabel',params.block_names,'XTickLabelRotation',20);
-        ylabel('Peak ΔF/F'); title(sprintf('%s stim (n=%d)',sl,sum(resp_mask)));
+        ylabel('Mean peak ΔF/F'); title(sprintf('%s stim (n=%d)',sl,sum(resp_mask)));
         box off;
     end
-    sgtitle('PdCO modulation — peak ΔF/F per block');
+    sgtitle('Mean peak ΔF/F per block');
     if params.save_figures
-        savefig(fig2, fullfile(params.output_dir,'fig2_pdco_modulation.fig'));
-        exportgraphics(fig2, fullfile(params.output_dir,'fig2_pdco_modulation.pdf'),...
+        savefig(fig2, fullfile(params.output_dir,'fig2_mean_peak_amplitude.fig'));
+        exportgraphics(fig2, fullfile(params.output_dir,'fig2_mean_peak_amplitude.pdf'),...
             'ContentType','vector');
-        exportgraphics(fig2, fullfile(params.output_dir,'fig2_pdco_modulation.png'),...
+        exportgraphics(fig2, fullfile(params.output_dir,'fig2_mean_peak_amplitude.png'),...
             'Resolution',300);
+    end
+
+    %% Fig 2b: Response probability across blocks
+    fig2b = figure('Name','Response probability','Color','w','Position',[175 175 700 500]);
+    for s = 1:2
+        sl = stim_labels{s};
+        if s==1; resp_mask=is_resp_optical; else; resp_mask=is_resp_whisker; end
+        if sum(resp_mask)==0; continue; end
+        subplot(1,2,s); hold on;
+        data_pr = modulation.(sl).pr(resp_mask,:);
+        bh = bar(1:3, mean(data_pr,1,'omitnan'), 0.5, 'FaceColor','flat');
+        for b=1:3; bh.CData(b,:) = block_colors{b}; end
+        errorbar(1:3, mean(data_pr,1,'omitnan'), ...
+                 std(data_pr,0,1,'omitnan')/sqrt(size(data_pr,1)),...
+                 'k.','LineWidth',1.5);
+        for r = 1:size(data_pr,1)
+            plot(1:3, data_pr(r,:),'o-','Color',[0.6 0.6 0.6],...
+                 'LineWidth',0.5,'MarkerSize',3,'HandleVisibility','off');
+        end
+        ylim([0 1]);
+        set(gca,'XTick',1:3,'XTickLabel',params.block_names,'XTickLabelRotation',20);
+        ylabel('Response probability (Pr)'); title(sprintf('%s stim (n=%d)',sl,sum(resp_mask)));
+        box off;
+    end
+    sgtitle('Response probability per block');
+    if params.save_figures
+        savefig(fig2b, fullfile(params.output_dir,'fig2b_response_probability.fig'));
+        exportgraphics(fig2b, fullfile(params.output_dir,'fig2b_response_probability.pdf'),...
+            'ContentType','vector');
+        exportgraphics(fig2b, fullfile(params.output_dir,'fig2b_response_probability.png'),...
+            'Resolution',300);
+    end
+
+    %% Fig 2c: Potency (peak ΔF/F of successful trials) across blocks
+    fig2c = figure('Name','Potency — peak ΔF/F successful trials','Color','w','Position',[200 200 700 500]);
+    for s = 1:2
+        sl = stim_labels{s};
+        if s==1; resp_mask=is_resp_optical; else; resp_mask=is_resp_whisker; end
+        if sum(resp_mask)==0; continue; end
+        subplot(1,2,s); hold on;
+        data_pot = modulation.(sl).potency(resp_mask,:);
+        bh = bar(1:3, mean(data_pot,1,'omitnan'), 0.5, 'FaceColor','flat');
+        for b=1:3; bh.CData(b,:) = block_colors{b}; end
+        errorbar(1:3, mean(data_pot,1,'omitnan'), ...
+                 std(data_pot,0,1,'omitnan')/sqrt(sum(resp_mask)),...
+                 'k.','LineWidth',1.5);
+        for r = 1:size(data_pot,1)
+            plot(1:3, data_pot(r,:),'o-','Color',[0.6 0.6 0.6],...
+                 'LineWidth',0.5,'MarkerSize',3,'HandleVisibility','off');
+        end
+        set(gca,'XTick',1:3,'XTickLabel',params.block_names,'XTickLabelRotation',20);
+        ylabel('Potency (peak ΔF/F)'); title(sprintf('%s stim (n=%d)',sl,sum(resp_mask)));
+        box off;
+    end
+    sgtitle('Potency — peak ΔF/F of successful trials only');
+    if params.save_figures
+        savefig(fig2c, fullfile(params.output_dir,'fig2c_potency.fig'));
+        exportgraphics(fig2c, fullfile(params.output_dir,'fig2c_potency.pdf'),...
+            'ContentType','vector');
+        exportgraphics(fig2c, fullfile(params.output_dir,'fig2c_potency.png'),...
+            'Resolution',300);
+    end
+
+    %% Fig 2d: Potency traces — mean of successful trials, all blocks overlaid
+    for s = 1:2
+        sl = stim_labels{s};
+        if s==1; resp_mask=is_resp_optical; stim_col=stim_colors{1};
+        else;     resp_mask=is_resp_whisker; stim_col=stim_colors{2}; end
+        if sum(resp_mask)==0; continue; end
+
+        fig2d = figure('Name',sprintf('Potency traces — %s',sl),'Color','w',...
+                       'Position',[225 225 900 420]);
+        hold on;
+        for b = 1:3
+            pt  = potency_traces.(sl){b};
+            if all(isnan(pt(:))); continue; end
+            gm  = mean(pt(resp_mask,:), 1, 'omitnan');
+            gs  = std(pt(resp_mask,:), 0, 1, 'omitnan') / sqrt(sum(resp_mask));
+            col = block_colors{b};
+            if s == 1
+                pre_frames  = 1 : opt_artifact_frames(1) - 1;
+                post_frames = opt_artifact_frames(end) + 1 : numel(time_axis);
+                for seg = {pre_frames, post_frames}
+                    f = seg{1};
+                    if numel(f) < 2; continue; end
+                    fill([time_axis(f), fliplr(time_axis(f))], ...
+                         [gm(f)+gs(f), fliplr(gm(f)-gs(f))], col, ...
+                         'FaceAlpha',0.15,'EdgeColor','none','HandleVisibility','off');
+                end
+                gm(opt_artifact_frames) = NaN;
+            else
+                fill([time_axis, fliplr(time_axis)], ...
+                     [gm+gs, fliplr(gm-gs)], col, ...
+                     'FaceAlpha',0.15,'EdgeColor','none','HandleVisibility','off');
+            end
+            plot(time_axis, gm, 'Color', col, 'LineWidth', 2, ...
+                 'DisplayName', params.block_names{b});
+        end
+        xline((params.stim_frame-1)/params.Fs,'--','Color',stim_col,'LineWidth',1.5,...
+              'Label','Stim onset','LabelVerticalAlignment','bottom','HandleVisibility','off');
+        if s==1
+            xline((params.stim_frame-1)/params.Fs + params.opt_pulse2_offset_s,'--',...
+                  'Color',stim_col,'LineWidth',1.5,'HandleVisibility','off');
+        end
+        xlabel('Time (s)'); ylabel('ΔF/F');
+        title(sprintf('Potency traces — %s stim (n=%d ROIs)', sl, sum(resp_mask)));
+        legend('Location','northeast'); box off;
+        if params.save_figures
+            savefig(fig2d, fullfile(params.output_dir,...
+                sprintf('fig2d_potency_traces_%s.fig',sl)));
+            exportgraphics(fig2d, fullfile(params.output_dir,...
+                sprintf('fig2d_potency_traces_%s.pdf',sl)),'ContentType','vector');
+            exportgraphics(fig2d, fullfile(params.output_dir,...
+                sprintf('fig2d_potency_traces_%s.png',sl)),'Resolution',300);
+        end
     end
 end
 
@@ -780,7 +959,7 @@ if params.plot_heatmaps
             subplot(1,3,b);
             imagesc(time_axis, 1:numel(sorted_rois), hm{b}, [clim_min clim_max]);
             colormap(gca, redwhiteblue_cmap(256)); colorbar; hold on;
-            xline(params.stim_frame/params.Fs,'w--','LineWidth',1.5,'HandleVisibility','off');
+            xline((params.stim_frame-1)/params.Fs,'w--','LineWidth',1.5,'HandleVisibility','off');
             xlabel('Time (s)'); ylabel('ROI (sorted)');
             title(params.block_names{b});
         end
@@ -822,11 +1001,23 @@ if params.plot_heatmaps
 end
 
 %% Fig 5: ROI classification pie chart
-fig5 = figure('Name','ROI classification','Color','w','Position',[300 200 500 450]);
+fig5 = figure('Name','ROI classification','Color','w','Position',[300 200 620 450]);
 counts = histcounts(roi_class, -0.5:3.5);
 non_zero = counts > 0;
-pie(counts(non_zero), class_labels(non_zero));
+p5 = pie(counts(non_zero), zeros(1,sum(non_zero)));
+% pie() always generates text objects — delete them all, use legend instead
+delete(findobj(fig5, 'Type','text'));
 colormap(fig5, class_colors(non_zero,:));
+total_rois = sum(counts);
+non_zero_labels = class_labels(non_zero);
+non_zero_counts = counts(non_zero);
+legend_labels = cell(1, sum(non_zero));
+for li = 1:sum(non_zero)
+    legend_labels{li} = sprintf('%s  (n=%d, %.1f%%)', ...
+        non_zero_labels{li}, non_zero_counts(li), 100*non_zero_counts(li)/total_rois);
+end
+lgd5 = legend(legend_labels, 'Location','eastoutside', 'FontSize',9);
+lgd5.EdgeColor = 'none';
 title(sprintf('ROI response classification (n=%d total)', n_roi));
 if params.save_figures
     savefig(fig5, fullfile(params.output_dir,'fig5_roi_classification.fig'));
@@ -860,6 +1051,7 @@ results.is_resp_whisker    = is_resp_whisker;
 results.trial_meta         = trial_meta;
 results.resp_stat_optical  = resp_stat_optical;
 results.resp_stat_whisker  = resp_stat_whisker;
+results.potency_traces     = potency_traces;
 results.time_axis          = time_axis;
 
 save_path = fullfile(params.output_dir, 'pdco_calcium_results.mat');

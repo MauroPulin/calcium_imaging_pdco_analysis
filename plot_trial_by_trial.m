@@ -14,14 +14,14 @@
 clear; clc; close all;
 
 %% ── USER PARAMETERS ─────────────────────────────────────────
-results_path = '\\sv-nas1.rcp.epfl.ch\Petersen-Lab\analysis\Mauro_Pulin\Data_all\Rig6\2026\20260520_GCaMP_PdCO\MP105\SI\FOV5\results\pdco_calcium_results.mat';
+results_path = '\\sv-nas1.rcp.epfl.ch\Petersen-Lab\analysis\Mauro_Pulin\Data_all\Rig6\2026\20260324_GCaMP_PdCO\MP099\FOV2\results\pdco_calcium_results.mat';
 
-n_rois_to_plot     = 1;       % top N ROIs per stim type
+n_rois_to_plot     = 2;       % top N ROIs per stim type
 n_trials_to_plot   = Inf;      % trials per block to plot: Inf = all, or e.g. 3 for first 3
 save_figures       = true;
 
 % Artifact frames to blank for optical trials (0-indexed, Suite2p)
-opt_artifact_frames = [60, 61, 62];
+opt_artifact_frames = [61, 62, 63];   % artifact appears 1 frame after stim onset (ScanImage readout timing)
 
 %% ── LOAD RESULTS ─────────────────────────────────────────────
 fprintf('Loading results...\n');
@@ -129,11 +129,11 @@ for s = 1:2
                 plot(ax, time_axis, tr, 'Color', col, 'LineWidth', 1.0);
 
                 % Stim marker
-                xline(ax, p.stim_frame/p.Fs, '--', 'Color', stim_colors{s}, ...
+                xline(ax, (p.stim_frame-1)/p.Fs, '--', 'Color', stim_colors{s}, ...
                       'LineWidth', 1.0, 'HandleVisibility','off');
                 if s == 1
-                    xline(ax, p.stim_frame/p.Fs + p.opt_pulse2_offset_s, '--', ...
-                          'Color', stim_colors{s}, 'LineWidth', 0.8, ...
+                    xline(ax, (p.stim_frame-1)/p.Fs + p.opt_pulse2_offset_s, '--', ...
+                          'Color', stim_colors{s}, 'LineWidth', 1, ...
                           'HandleVisibility','off');
                 end
 
